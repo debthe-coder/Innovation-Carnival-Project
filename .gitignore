@@ -1,23 +1,8 @@
-# Dependencies
 node_modules/
-
-# Build outputs
-dist/
-*.tsbuildinfo
-
-# Local database & runtime artifacts
-/data/
-/server/data/
-*.db
-*.db-shm
-*.db-wal
-
-# Environment & secrets
+client/node_modules/
+server/node_modules/
 .env
-.env.local
-.env.*.local
-
-# OS & logs
+.env.*
 .DS_Store
-*.log
-npm-debug.log*
+dist/
+build/
