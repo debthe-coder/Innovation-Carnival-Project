@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { X, Key, CheckCircle2, Cpu, Shield, Sun, Moon, Settings, Check } from 'lucide-react';
+import { X, Key, CheckCircle2, Cpu, Shield, Sun, Moon, Settings, Check, Server } from 'lucide-react';
 import { ThemeMode } from '../types';
+import { resetApiConnectionCache } from '../api/client';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -20,6 +21,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onToggleTheme,
 }) => {
   const [keyInput, setKeyInput] = useState(geminiApiKey);
+  const [backendUrlInput, setBackendUrlInput] = useState(
+    () => localStorage.getItem('codecase_backend_url') || ''
+  );
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
@@ -40,6 +44,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSave = () => {
     setGeminiApiKey(keyInput);
     localStorage.setItem('codecase_gemini_api_key', keyInput);
+    const trimmedUrl = backendUrlInput.trim();
+    if (trimmedUrl) {
+      localStorage.setItem('codecase_backend_url', trimmedUrl);
+    } else {
+      localStorage.removeItem('codecase_backend_url');
+    }
+    resetApiConnectionCache();
     setSaved(true);
     window.setTimeout(() => {
       setSaved(false);
@@ -133,6 +144,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
             <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
               If left empty, Code&amp;Case uses its built-in heuristic &amp; algorithmic engine to structure questions and generate verified test suites.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="font-bold flex items-center gap-1.5 text-xs">
+                <Server className="w-3.5 h-3.5" style={{ color: 'var(--primary)' }} />
+                <span>Backend server URL</span>
+              </label>
+              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Optional (for static hosting)
+              </span>
+            </div>
+            <input
+              type="url"
+              value={backendUrlInput}
+              onChange={(e) => setBackendUrlInput(e.target.value)}
+              placeholder="e.g. http://localhost:3001 or https://your-api.onrender.com"
+              className="cc-input w-full px-4 py-2.5 rounded-full text-xs font-code"
+            />
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              When hosted statically (e.g. Netlify) with no backend connected, Python runs directly in your browser and Java/C++/C require a connected backend URL.
             </p>
           </div>
 

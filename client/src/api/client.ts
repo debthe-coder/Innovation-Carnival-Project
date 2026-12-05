@@ -7,13 +7,71 @@ import {
   UserProfile,
   UserProgress,
 } from '../types';
+import { offlineFallback } from '../utils/offlineFallback';
 
-const API_BASE = '/api';
+class BackendUnavailableError extends Error {}
+class ApiHttpError extends Error {}
+
+let backendReachableCache: boolean | null = null;
+
+export function resetApiConnectionCache(): void {
+  backendReachableCache = null;
+}
+
+function getApiBase(): string {
+  const custom =
+    typeof localStorage !== 'undefined'
+      ? localStorage.getItem('codecase_backend_url')?.trim()
+      : '';
+  if (custom) {
+    return `${custom.replace(/\/+$/, '')}/api`;
+  }
+  const envUrl = (import.meta as any).env?.VITE_API_URL?.trim();
+  if (envUrl) {
+    return `${envUrl.replace(/\/+$/, '')}/api`;
+  }
+  return '/api';
+}
+
+async function requestJson(path: string, init?: RequestInit): Promise<any> {
+  if (backendReachableCache === false) {
+    throw new BackendUnavailableError('Static offline mode active');
+  }
+  const res = await fetch(`${getApiBase()}${path}`, init);
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    backendReachableCache = false;
+    throw new BackendUnavailableError('Non-JSON response from origin');
+  }
+  backendReachableCache = true;
+  const data = await res.json();
+  if (!res.ok) {
+    throw new ApiHttpError(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+async function withFallback<T>(
+  networkFn: () => Promise<T>,
+  fallbackFn: () => T | Promise<T>
+): Promise<T> {
+  try {
+    return await networkFn();
+  } catch (err) {
+    if (err instanceof ApiHttpError) {
+      throw err;
+    }
+    backendReachableCache = false;
+    return await fallbackFn();
+  }
+}
 
 export const apiClient = {
   async getHealth() {
-    const res = await fetch(`${API_BASE}/health`);
-    return res.json();
+    return withFallback(
+      () => requestJson('/health'),
+      () => ({ status: 'static', mode: 'browser', problemsCount: 106 })
+    );
   },
 
   async listProblems(filter?: {
@@ -27,17 +85,21 @@ export const apiClient = {
     if (filter?.difficulty) params.append('difficulty', filter.difficulty);
     if (filter?.topic) params.append('topic', filter.topic);
     if (filter?.isCustom !== undefined) params.append('isCustom', String(filter.isCustom));
-    const res = await fetch(`${API_BASE}/problems?${params.toString()}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to fetch problems');
-    return data;
+
+    return withFallback(
+      () => requestJson(`/problems?${params.toString()}`),
+      () => offlineFallback.listProblems(filter)
+    );
   },
 
   async getProblem(id: string): Promise<PublicProblem> {
-    const res = await fetch(`${API_BASE}/problems/${id}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to fetch problem');
-    return data.problem;
+    return withFallback(
+      async () => {
+        const data = await requestJson(`/problems/${id}`);
+        return data.problem;
+      },
+      () => offlineFallback.getProblem(id)
+    );
   },
 
   async analyzeProblem(
@@ -45,49 +107,59 @@ export const apiClient = {
     customTitle?: string,
     geminiApiKey?: string
   ): Promise<PublicProblem> {
-    const res = await fetch(`${API_BASE}/problems/analyze`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rawText, customTitle, geminiApiKey }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to analyze problem');
-    return data.problem;
+    return withFallback(
+      async () => {
+        const data = await requestJson('/problems/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rawText, customTitle, geminiApiKey }),
+        });
+        return data.problem;
+      },
+      () => offlineFallback.analyzeProblem(rawText, customTitle, geminiApiKey)
+    );
   },
 
   async saveProblem(problem: PublicProblem): Promise<PublicProblem> {
-    const res = await fetch(`${API_BASE}/problems`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(problem),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to save problem');
-    return data.problem;
+    return withFallback(
+      async () => {
+        const data = await requestJson('/problems', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(problem),
+        });
+        return data.problem;
+      },
+      () => offlineFallback.saveProblem(problem)
+    );
   },
 
   async deleteProblem(id: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/problems/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to delete problem');
+    await withFallback(
+      () => requestJson(`/problems/${id}`, { method: 'DELETE' }),
+      () => {
+        offlineFallback.deleteProblem(id);
+      }
+    );
   },
 
   async exportCustomProblems() {
-    const res = await fetch(`${API_BASE}/problems/export/custom`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to export problems');
-    return data;
+    return withFallback(
+      () => requestJson('/problems/export/custom'),
+      () => offlineFallback.exportCustomProblems()
+    );
   },
 
   async importCustomProblems(payload: unknown) {
-    const res = await fetch(`${API_BASE}/problems/import`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to import problems');
-    return data;
+    return withFallback(
+      () =>
+        requestJson('/problems/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+      () => offlineFallback.importCustomProblems(payload)
+    );
   },
 
   async runCustomCode(
@@ -95,14 +167,17 @@ export const apiClient = {
     code: string,
     customInput: string
   ): Promise<ExecutionResult> {
-    const res = await fetch(`${API_BASE}/execute/run`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ language, code, customInput }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Execution failed');
-    return data.result;
+    return withFallback(
+      async () => {
+        const data = await requestJson('/execute/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ language, code, customInput }),
+        });
+        return data.result;
+      },
+      () => offlineFallback.runCustomCode(language, code, customInput)
+    );
   },
 
   async runTestSuite(
@@ -110,14 +185,17 @@ export const apiClient = {
     language: Language,
     code: string
   ): Promise<TestSuiteResult> {
-    const res = await fetch(`${API_BASE}/execute/test`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ problemId, language, code }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Test suite failed');
-    return data.data;
+    return withFallback(
+      async () => {
+        const data = await requestJson('/execute/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ problemId, language, code }),
+        });
+        return data.data;
+      },
+      () => offlineFallback.runTestSuite(problemId, language, code)
+    );
   },
 
   async checkUnlockStatus(
@@ -126,14 +204,15 @@ export const apiClient = {
     code: string,
     unlockToken?: string
   ): Promise<{ unlocked: boolean; codeHash: string }> {
-    const res = await fetch(`${API_BASE}/solutions/unlock-status`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ problemId, language, code, unlockToken }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Unlock check failed');
-    return data;
+    return withFallback(
+      () =>
+        requestJson('/solutions/unlock-status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ problemId, language, code, unlockToken }),
+        }),
+      () => offlineFallback.checkUnlockStatus(problemId, language, code, unlockToken)
+    );
   },
 
   async revealSolution(
@@ -142,34 +221,44 @@ export const apiClient = {
     code: string,
     unlockToken?: string
   ): Promise<{ unlocked: boolean; language: Language; solutionCode: string; explanation: string }> {
-    const res = await fetch(`${API_BASE}/solutions/reveal`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ problemId, language, code, unlockToken }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to reveal solution');
-    return data;
+    return withFallback(
+      () =>
+        requestJson('/solutions/reveal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ problemId, language, code, unlockToken }),
+        }),
+      () => offlineFallback.revealSolution(problemId, language, code, unlockToken)
+    );
   },
 
   async getDraft(problemId: string, language: Language): Promise<string | null> {
-    const res = await fetch(`${API_BASE}/drafts/${problemId}/${language}`);
-    const data = await res.json();
-    return data.code ?? null;
+    return withFallback(
+      async () => {
+        const data = await requestJson(`/drafts/${problemId}/${language}`);
+        return data.code ?? null;
+      },
+      () => offlineFallback.getDraft(problemId, language)
+    );
   },
 
   async saveDraft(problemId: string, language: Language, code: string): Promise<void> {
-    await fetch(`${API_BASE}/drafts/${problemId}/${language}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
-    });
+    await withFallback(
+      () =>
+        requestJson(`/drafts/${problemId}/${language}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
+        }),
+      () => {
+        offlineFallback.saveDraft(problemId, language, code);
+      }
+    );
   },
 
   async getNote(problemId: string): Promise<string> {
     try {
-      const res = await fetch(`${API_BASE}/notes/${problemId}`);
-      const data = await res.json();
+      const data = await requestJson(`/notes/${problemId}`);
       return typeof data.content === 'string' ? data.content : '';
     } catch {
       return '';
@@ -178,8 +267,7 @@ export const apiClient = {
 
   async getAllNotes(): Promise<Record<string, string>> {
     try {
-      const res = await fetch(`${API_BASE}/notes`);
-      const data = await res.json();
+      const data = await requestJson('/notes');
       return data.notes && typeof data.notes === 'object' ? data.notes : {};
     } catch {
       return {};
@@ -188,7 +276,7 @@ export const apiClient = {
 
   async saveNote(problemId: string, content: string): Promise<void> {
     try {
-      await fetch(`${API_BASE}/notes/${problemId}`, {
+      await requestJson(`/notes/${problemId}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content }),
@@ -199,29 +287,36 @@ export const apiClient = {
   },
 
   async getAllProgress(): Promise<Record<string, UserProgress>> {
-    const res = await fetch(`${API_BASE}/progress`);
-    const data = await res.json();
-    return data.progress ?? {};
+    return withFallback(
+      async () => {
+        const data = await requestJson('/progress');
+        return data.progress ?? {};
+      },
+      () => offlineFallback.getAllProgress()
+    );
   },
 
   async resetProgress(): Promise<void> {
-    const res = await fetch(`${API_BASE}/progress/reset`, { method: 'POST' });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to reset progress');
+    await withFallback(
+      () => requestJson('/progress/reset', { method: 'POST' }),
+      () => {
+        offlineFallback.resetProgress();
+      }
+    );
   },
 
   async saveSolveTime(problemId: string, solveSeconds: number): Promise<UserProgress | null> {
-    try {
-      const res = await fetch(`${API_BASE}/progress/solve-time`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ problemId, solveSeconds }),
-      });
-      const data = await res.json();
-      return data.progress ?? null;
-    } catch {
-      return null;
-    }
+    return withFallback(
+      async () => {
+        const data = await requestJson('/progress/solve-time', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ problemId, solveSeconds }),
+        });
+        return data.progress ?? null;
+      },
+      () => offlineFallback.saveSolveTime(problemId, solveSeconds)
+    );
   },
 
   async explainError(payload: {
@@ -237,24 +332,26 @@ export const apiClient = {
     actualOutput?: string;
     geminiApiKey?: string;
   }): Promise<ExplainErrorResponse> {
-    const res = await fetch(`${API_BASE}/execute/explain-error`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to analyze error');
-    return {
-      explanation: data.explanation,
-      nudge: data.nudge,
-      source: data.source || 'diagnostic',
-    };
+    return withFallback(
+      async () => {
+        const data = await requestJson('/execute/explain-error', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        return {
+          explanation: data.explanation,
+          nudge: data.nudge,
+          source: data.source || 'diagnostic',
+        };
+      },
+      () => offlineFallback.explainError(payload)
+    );
   },
 
   async getProfile(): Promise<UserProfile | null> {
     try {
-      const res = await fetch(`${API_BASE}/profile`);
-      const data = await res.json();
+      const data = await requestJson('/profile');
       return data.profile ?? null;
     } catch {
       return null;
@@ -263,7 +360,7 @@ export const apiClient = {
 
   async saveProfile(profile: UserProfile): Promise<void> {
     try {
-      await fetch(`${API_BASE}/profile`, {
+      await requestJson('/profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(profile),
